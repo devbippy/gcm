@@ -105,6 +105,16 @@ input::placeholder{color:#ffffff70}
 .phone .opt.sel::after{content:'Locked in';margin-left:auto;font-size:14px;background:#0004;padding:4px 10px;border-radius:999px}
 .ptimer{font-size:20px;font-weight:700;color:var(--gold)}
 .huge{font-size:72px;line-height:1}
+.board{margin-top:22px;border-top:2px solid #ffffff22;padding-top:18px}
+.card>.board:first-child{margin-top:0;border-top:0;padding-top:0}
+.board h3{font-size:26px}
+.board table{width:100%;border-collapse:collapse;margin-top:10px;font-size:17px}
+.board th{text-align:left;font-weight:500;color:var(--mute);font-size:14px;padding:4px 8px}
+.board td{padding:7px 8px;border-top:1px solid #ffffff18;font-variant-numeric:tabular-nums}
+.board td:nth-child(2){font-weight:600}
+.board tbody tr:first-child td{color:var(--gold)}
+.board tr.gone td{opacity:.5}
+button.small{min-height:40px;padding:6px 14px;font-size:15px}
 .santa-role{background:linear-gradient(160deg,#7a1720,#3b0b10);border-radius:22px;padding:16px;margin-bottom:14px;text-align:center}
 </style>
 </head>
@@ -235,22 +245,38 @@ function home(err) {
     store.set('oeo-name', name);
     player(code, name, false);
   };
-  const hb = $('#hostb'); if (hb) hb.onclick = host;
+  const hb = $('#hostb'); if (hb) hb.onclick = () => host();
   if (!room) $('#code').focus(); else $('#name').focus();
 }
 
-/* ================= HOST ================= */
-const H = { players: new Map(), santa: null, phase: 'lobby', round: 0, secs: 20, mode: 'random', used: new Set(), opts: [], prompt: null, deadline: 0, pick: null, result: null, timer: 0 };
+/* ================= HOST (the host is always Santa) ================= */
+const H = { players: new Map(), santa: null, phase: 'lobby', round: 0, secs: 20, used: new Set(), opts: [], prompt: null, deadline: 0, pick: null, result: null, timer: 0, waiting: false, resetArm: false };
+const SURVIVE_PTS = 1, WIN_PTS = 5;
 
-function host() {
+/* scoreboard: kept in the host browser, keyed by each phone's player id */
+function loadScores() { try { const s = JSON.parse(store.get('oeo-scores')); if (s && s.players) return s; } catch {} return { players: {}, games: [] }; }
+H.scores = loadScores();
+const saveScores = () => store.set('oeo-scores', JSON.stringify(H.scores));
+function sc(p) { return H.scores.players[p.id] ||= { name: p.name, pts: 0, wins: 0, games: 0 }; }
+function ranked() { return Object.entries(H.scores.players).map(([id, s]) => ({ id, ...s })).sort((a, b) => b.pts - a.pts || b.wins - a.wins || a.name.localeCompare(b.name)); }
+function rankOf(id) { const r = ranked(); const i = r.findIndex(x => x.id === id); if (i < 0) return null; let k = i; while (k > 0 && r[k - 1].pts === r[i].pts && r[k - 1].wins === r[i].wins) k--; return k + 1; }
+
+function host(tries = 0) {
   bell([[0.0001, 0]]); // unlock audio on this click
-  const code = Array.from({ length: 4 }, () => LETTERS[Math.random() * LETTERS.length | 0]).join('');
-  app.innerHTML = `<div class="home"><div><h1 class="brand">Odd Elf Out</h1><p class="tag">Opening the workshop…</p></div></div>`;
+  let saved = null; try { saved = JSON.parse(store.get('oeo-room')); } catch {}
+  const reuse = saved && Date.now() - saved.at < 12 * 3600e3 && tries < 5;
+  const code = reuse ? saved.code : Array.from({ length: 4 }, () => LETTERS[Math.random() * LETTERS.length | 0]).join('');
+  app.innerHTML = `<div class="home"><div><h1 class="brand">Odd Elf Out</h1><p class="tag">${tries ? 'Reopening your room…' : 'Opening the workshop…'}</p></div></div>`;
   const peer = new Peer(PREFIX + code, peerOpts());
   H.peer = peer;
-  peer.on('open', () => { H.code = code; renderHost(); });
+  peer.on('open', () => { H.code = code; store.set('oeo-room', JSON.stringify({ code, at: Date.now() })); renderHost(); });
   peer.on('error', e => {
-    if (e.type === 'unavailable-id') { peer.destroy(); return host(); }
+    if (e.type === 'unavailable-id' && !H.code) {
+      peer.destroy();
+      // after a reload the old room id takes a few seconds to free up: retry it, then give up and make a new one
+      if (reuse) return setTimeout(() => host(tries + 1), 2500);
+      return host(5);
+    }
     if (e.type === 'peer-unavailable') return;
     console.warn(e);
     if (!H.code) app.innerHTML = `<div class="home"><div class="card"><h2>Couldn’t open a room</h2><p class="err">${esc(e.type || e.message)}</p><button onclick="location.reload()">Try again</button></div></div>`;
@@ -261,7 +287,7 @@ function host() {
     conn.on('close', () => hostClose(conn));
     conn.on('error', () => hostClose(conn));
   });
-  setInterval(tickHost, 250);
+  if (!H.ticking) H.ticking = setInterval(tickHost, 250);
 }
 
 function alive() { return [...H.players.values()].filter(p => p.alive); }
@@ -278,6 +304,7 @@ function hostData(conn, d) {
       let n = name, i = 2; while (taken.has(n.toLowerCase())) n = name + ' ' + i++;
       p = { id: pid, name: n, conn, on: true, alive: H.phase === 'lobby', late: H.phase !== 'lobby', choice: null, outRound: 0, why: '' };
       H.players.set(pid, p);
+      sc(p).name = n; saveScores();
     }
     conn.pid = pid;
     send(p); renderHost();
@@ -285,14 +312,18 @@ function hostData(conn, d) {
     conn.santa = true; H.santa = conn; sendSanta(); renderHost();
   } else if (d.t === 'answer') {
     const p = H.players.get(conn.pid);
-    if (!p || !p.alive || H.phase !== 'question' || d.round !== H.round) return;
+    if (!p || !p.alive || H.phase !== 'question' || d.round !== H.round || Date.now() > H.deadline + 500) return;
     if (!(d.choice >= 0 && d.choice < H.opts.length)) return;
     p.choice = d.choice; send(p); renderHost(); maybeEarly();
   } else if (d.t === 'santaPick') {
     if (!conn.santa || H.phase !== 'question' || d.round !== H.round) return;
     if (!(d.choice >= 0 && d.choice < H.opts.length)) return;
-    H.pick = d.choice; sendSanta(); renderHost(); maybeEarly();
+    santaPick(d.choice);
   }
+}
+function santaPick(k) {
+  H.pick = k; sendSanta(); renderHost();
+  if (H.waiting) { clearTimeout(H.timer); H.timer = setTimeout(endRound, 600); } else maybeEarly();
 }
 function hostClose(conn) {
   if (conn.santa && H.santa === conn) H.santa = null;
@@ -302,12 +333,11 @@ function hostClose(conn) {
 }
 function maybeEarly() {
   const a = alive();
-  const santaReady = H.mode !== 'phone' || !H.santa || H.pick != null;
-  if (a.length && a.every(p => p.choice != null) && santaReady) { clearTimeout(H.timer); H.timer = setTimeout(endRound, 900); }
+  if (H.pick != null && a.length && a.every(p => p.choice != null)) { clearTimeout(H.timer); H.timer = setTimeout(endRound, 900); }
 }
 
 function pState(p) {
-  const s = { t: 'state', role: 'elf', code: H.code, phase: H.phase, round: H.round, name: p.name, alive: p.alive, late: p.late, choice: p.choice, aliveCount: alive().length, total: H.players.size };
+  const s = { t: 'state', role: 'elf', code: H.code, phase: H.phase, round: H.round, name: p.name, alive: p.alive, late: p.late, choice: p.choice, aliveCount: alive().length, total: H.players.size, pts: sc(p).pts, wins: sc(p).wins, rank: rankOf(p.id), waiting: H.waiting };
   if (H.phase === 'question' || H.phase === 'reveal') { s.q = H.prompt[1]; s.emo = H.prompt[0]; s.opts = H.opts; s.left = Math.max(0, H.deadline - Date.now()); }
   if (H.phase === 'reveal') { s.pick = H.result.pick; s.miracle = H.result.miracle; s.outNow = p.outRound === H.round; s.why = p.why; }
   if (H.phase === 'over' || (H.phase === 'reveal' && H.result.winner)) s.winner = H.result?.winner || null;
@@ -316,15 +346,17 @@ function pState(p) {
 function send(p) { if (p.conn && p.conn.open) try { p.conn.send(pState(p)); } catch {} }
 function sendSanta() {
   if (!H.santa || !H.santa.open) return;
-  const s = { t: 'state', role: 'santa', code: H.code, phase: H.phase, round: H.round, mode: H.mode, pick: H.pick, aliveCount: alive().length };
+  const s = { t: 'state', role: 'santa', code: H.code, phase: H.phase, round: H.round, pick: H.pick, aliveCount: alive().length, total: H.players.size, waiting: H.waiting };
   if (H.phase === 'question' || H.phase === 'reveal') { s.q = H.prompt[1]; s.emo = H.prompt[0]; s.opts = H.opts; s.left = Math.max(0, H.deadline - Date.now()); }
   if (H.phase === 'reveal') s.pick = H.result.pick;
+  if (H.phase === 'over') s.winner = H.result?.winner || null;
   try { H.santa.send(s); } catch {}
 }
 function broadcast() { H.players.forEach(send); sendSanta(); }
 
 function startRound() {
   if (alive().length < 2) return;
+  if (H.round === 0) { alive().forEach(p => sc(p).games++); saveScores(); }
   if (H.used.size >= PROMPTS.length) H.used.clear();
   let i; do { i = Math.random() * PROMPTS.length | 0; } while (H.used.has(i));
   H.used.add(i);
@@ -332,7 +364,7 @@ function startRound() {
   const n = alive().length > 6 ? 4 : 3;
   H.opts = shuffle(H.prompt[2]).slice(0, n);
   H.players.forEach(p => { p.choice = null; });
-  H.round++; H.pick = null; H.result = null;
+  H.round++; H.pick = null; H.result = null; H.waiting = false;
   H.phase = 'question';
   H.deadline = Date.now() + H.secs * 1000;
   clearTimeout(H.timer); H.timer = setTimeout(endRound, H.secs * 1000 + 400);
@@ -342,17 +374,30 @@ function startRound() {
 function endRound() {
   if (H.phase !== 'question') return;
   clearTimeout(H.timer);
-  const santaChose = H.mode === 'phone' && H.santa && H.pick != null;
-  if (!santaChose) H.pick = Math.random() * H.opts.length | 0;
+  if (H.pick == null) {
+    // Santa (the host) hasn't chosen: lock the elves' answers and wait for Santa
+    if (Date.now() < H.deadline) H.deadline = Date.now();
+    if (!H.waiting) { H.waiting = true; broadcast(); renderHost(); }
+    return;
+  }
+  H.waiting = false;
   const a = alive();
   const outs = a.filter(p => p.choice == null || p.choice === H.pick);
   const miracle = outs.length === a.length;
   if (!miracle) outs.forEach(p => { p.alive = false; p.outRound = H.round; p.why = p.choice == null ? 'snoozed' : 'matched'; });
   const left = alive();
+  if (!miracle) left.forEach(p => { sc(p).pts += SURVIVE_PTS; });
+  const winner = left.length === 1 ? left[0] : null;
+  if (winner) {
+    const s = sc(winner); s.pts += WIN_PTS; s.wins++;
+    H.scores.games.unshift({ at: Date.now(), winner: winner.name, players: a.length + [...H.players.values()].filter(p => !p.alive && !p.late && p.outRound < H.round).length, rounds: H.round });
+    H.scores.games = H.scores.games.slice(0, 50);
+  }
+  saveScores();
   const tally = H.opts.map((_, k) => a.filter(p => p.choice === k).map(p => p.name));
-  H.result = { pick: H.pick, miracle, outs: miracle ? [] : outs.map(p => ({ name: p.name, why: p.why })), tally, winner: left.length === 1 ? left[0].name : null };
+  H.result = { pick: H.pick, miracle, outs: miracle ? [] : outs.map(p => ({ name: p.name, why: p.why })), tally, winner: winner ? winner.name : null };
   H.phase = 'reveal';
-  bell(H.result.winner ? FANFARE : DING);
+  bell(winner ? FANFARE : DING);
   broadcast(); renderHost();
 }
 
@@ -362,7 +407,7 @@ function nextStep() {
 }
 function newGame() {
   H.players.forEach(p => { p.alive = true; p.late = false; p.choice = null; p.outRound = 0; p.why = ''; });
-  H.round = 0; H.phase = 'lobby'; H.result = null; H.pick = null;
+  H.round = 0; H.phase = 'lobby'; H.result = null; H.pick = null; H.waiting = false;
   broadcast(); renderHost();
 }
 
@@ -370,13 +415,30 @@ function tickHost() {
   if (H.phase !== 'question') return;
   const left = Math.max(0, H.deadline - Date.now());
   const bar = $('#tbar'); if (bar) bar.style.width = (left / (H.secs * 1000) * 100) + '%';
-  const t = $('#tnum'); if (t) t.textContent = Math.ceil(left / 1000) + 's';
+  const t = $('#tnum'); if (t) t.textContent = H.waiting ? '' : Math.ceil(left / 1000) + 's';
 }
 
 function chipsHtml(removable) {
   const ps = [...H.players.values()];
   if (!ps.length) return '<p class="muted">Waiting for elves to join…</p>';
   return `<div class="chips">${ps.map(p => `<span class="chip ${p.alive ? '' : 'out'} ${p.on ? '' : 'off'}" title="${p.on ? '' : 'Disconnected'}">${esc(p.name)}${removable ? `<button data-kick="${esc(p.id)}" aria-label="Remove ${esc(p.name)}">✕</button>` : ''}</span>`).join('')}</div>`;
+}
+
+function boardHtml(limit = 10, controls = false) {
+  const r = ranked();
+  const g = H.scores.games;
+  const here = new Set(H.players.keys());
+  const rows = r.slice(0, limit).map((x, i) => `<tr class="${here.has(x.id) ? '' : 'gone'}"><td>${rankOf(x.id)}</td><td>${esc(x.name)}</td><td>${x.pts}</td><td>${x.wins}</td><td>${x.games}</td></tr>`).join('');
+  return `<div class="board">
+    <div class="row" style="justify-content:space-between"><h3>Scoreboard</h3><span class="muted" style="font-size:15px">Survive a round +${SURVIVE_PTS} · Win a game +${WIN_PTS}</span></div>
+    ${r.length ? `<table><thead><tr><th>#</th><th>Elf</th><th>Points</th><th>Wins</th><th>Games</th></tr></thead><tbody>${rows}</tbody></table>` : '<p class="muted">No scores yet. Points start counting from the first round.</p>'}
+    ${g.length ? `<p class="muted" style="font-size:15px;margin:10px 0 0">Past winners: ${g.slice(0, 6).map(x => esc(x.winner)).join(', ')}${g.length > 6 ? '…' : ''} (${g.length} game${g.length === 1 ? '' : 's'})</p>` : ''}
+    ${controls && r.length ? `<div class="row" style="margin-top:12px"><button class="ghost small" id="copyb">Copy scores</button><button class="ghost small" id="resetb">${H.resetArm ? 'Tap again to wipe all scores' : 'Reset scores'}</button></div>` : ''}
+  </div>`;
+}
+function scoresText() {
+  return 'Odd Elf Out scoreboard\n' + ranked().map(x => `${rankOf(x.id)}. ${x.name}: ${x.pts} pts, ${x.wins} wins, ${x.games} games`).join('\n') +
+    (H.scores.games.length ? '\n\nWinners: ' + H.scores.games.map(x => x.winner).join(', ') : '');
 }
 
 function renderHost() {
@@ -402,43 +464,47 @@ function renderHost() {
           <label>Seconds per round
             <select id="secs">${[10, 15, 20, 30, 45].map(s => `<option ${s === H.secs ? 'selected' : ''}>${s}</option>`).join('')}</select>
           </label>
-          <label>Who is Santa?
-            <select id="mode"><option value="random" ${H.mode === 'random' ? 'selected' : ''}>Random (the North Pole decides)</option><option value="phone" ${H.mode === 'phone' ? 'selected' : ''}>A person on a Santa phone</option></select>
-          </label>
         </div>
-        ${H.mode === 'phone' ? `<div class="santa-link"><div class="qr">${qrSvg(santaUrl)}</div><div><b>${H.santa ? 'Santa is connected.' : 'Santa phone: scan this privately.'}</b><div class="muted" style="font-size:15px">Santa secretly picks each round and is never eliminated. If no Santa is connected, the pick is random.</div></div></div>` : ''}
+        <div class="santa-link"><div class="qr">${qrSvg(santaUrl)}</div><div><b>${H.santa ? 'Santa’s phone is connected.' : 'You are Santa.'}</b><div class="muted" style="font-size:15px">Each round, secretly pick with keys <b>1</b>–<b>4</b> on this keyboard, or scan this code privately to pick on your phone. The round waits for Santa’s pick.</div></div></div>
         <div class="row" style="margin-top:18px"><button id="start" class="red" ${H.players.size < 2 ? 'disabled' : ''}>Start the game</button><span class="muted">${H.players.size < 2 ? 'Need at least 2 elves.' : ''}</span></div>
+        ${boardHtml(10, true)}
       </div></div>`;
   } else if (H.phase === 'question') {
     const answered = a.filter(p => p.choice != null).length;
+    const santaLine = H.pick != null ? 'Santa has chosen' : (H.santa ? 'Santa is choosing on the Santa phone' : 'Santa: press 1–' + H.opts.length + ' to choose secretly');
     body = `<div class="qhead"><div class="emo">${H.prompt[0]}</div><h2>${esc(H.prompt[1])}</h2></div>
       <div class="timer"><i id="tbar"></i></div>
       <div class="opts">${H.opts.map((o, k) => `<div class="opt c${k}"><span class="g">${GLYPH[k]}</span><span class="l">${esc(o)}</span></div>`).join('')}</div>
-      <div class="status"><span class="big">${answered} of ${a.length} elves locked in${H.mode === 'phone' && H.santa ? (H.pick != null ? ' · Santa has chosen' : ' · Santa is thinking') : ''}</span><span class="row"><span class="big" id="tnum"></span><button id="reveal" class="ghost">Reveal now</button></span></div>
+      ${H.waiting ? `<div class="banner miracle">Time’s up! Answers are locked. Waiting for Santa…</div>` : ''}
+      <div class="status"><span class="big">${answered} of ${a.length} elves locked in · ${santaLine}</span><span class="row"><span class="big" id="tnum"></span><button id="reveal" class="ghost" ${H.pick == null ? 'disabled title="Santa has to choose first"' : ''}>Reveal now</button></span></div>
       <div style="margin-top:18px">${chipsHtml(false)}</div>`;
   } else if (H.phase === 'reveal') {
     const r = H.result;
     const naughty = r.outs.filter(o => o.why === 'matched').map(o => o.name);
     const snoozed = r.outs.filter(o => o.why === 'snoozed').map(o => o.name);
     let banner;
-    if (r.miracle) banner = `<div class="banner miracle">A Christmas miracle! Everyone matched Santa or snoozed, so nobody is out.</div>`;
-    else if (!r.outs.length) banner = `<div class="banner safe">Nobody matched Santa. Everyone survives!</div>`;
+    if (r.miracle) banner = `<div class="banner miracle">A Christmas miracle! Everyone matched Santa or snoozed, so nobody is out (and nobody scores).</div>`;
+    else if (!r.outs.length) banner = `<div class="banner safe">Nobody matched Santa. Everyone survives! +${SURVIVE_PTS} each</div>`;
     else banner = `<div class="banner naughty">${naughty.length ? `Naughty list: ${esc(naughty.join(', '))}` : ''}${naughty.length && snoozed.length ? '<br>' : ''}${snoozed.length ? `Fell asleep by the fire: ${esc(snoozed.join(', '))}` : ''}</div>`;
     body = `<div class="qhead"><div class="emo">${H.prompt[0]}</div><h2>${esc(H.prompt[1])}</h2></div>
       <div class="opts" style="margin-top:28px">${H.opts.map((o, k) => `<div class="opt c${k} ${k === r.pick ? 'santa' : 'dim'}"><span class="n">${r.tally[k].length}</span><span class="g">${GLYPH[k]}</span><span class="l">${esc(o)}</span><span class="who">${esc(r.tally[k].join(', '))}</span></div>`).join('')}</div>
       ${banner}
-      <div class="status"><span class="big">${r.winner ? `${esc(r.winner)} is the last elf standing!` : `${a.length} elves still in`}</span><button id="next" class="red">${r.winner ? 'Crown the winner' : 'Next round'}</button></div>
+      <div class="status"><span class="big">${r.winner ? `${esc(r.winner)} is the last elf standing! +${WIN_PTS}` : `${a.length} elves still in${r.miracle ? '' : ` · survivors +${SURVIVE_PTS}`}`}</span><button id="next" class="red">${r.winner ? 'Crown the winner' : 'Next round'}</button></div>
       <div style="margin-top:18px">${chipsHtml(false)}</div>`;
   } else if (H.phase === 'over') {
-    body = `<div class="winner">${crownSvg}<div class="muted big">The last elf standing</div><h2 class="brand">${esc(H.result.winner)}</h2><p class="big">Survived ${H.round} rounds of Santa’s mind games.</p><div class="row" style="justify-content:center;margin-top:20px"><button id="again" class="red">Play again</button></div></div>
-      <div style="margin-top:18px">${chipsHtml(false)}</div>`;
+    body = `<div class="lobby"><div class="winner">${crownSvg}<div class="muted big">The last elf standing</div><h2 class="brand">${esc(H.result.winner)}</h2><p class="big">Survived ${H.round} rounds of Santa’s mind games.</p><div class="row" style="justify-content:center;margin-top:20px"><button id="again" class="red">Play again</button></div></div>
+      <div class="card">${boardHtml(12, true)}</div></div>`;
   }
   app.innerHTML = `<div class="wrap">${topbar}${body}</div>`;
   tickHost();
   const on = (id, f) => { const el = $('#' + id); if (el) el.onclick = f; };
   on('start', startRound); on('reveal', endRound); on('next', nextStep); on('again', newGame);
+  on('copyb', async () => { const b = $('#copyb'); try { await navigator.clipboard.writeText(scoresText()); b.textContent = 'Copied!'; } catch { b.textContent = 'Copy failed'; } });
+  on('resetb', () => {
+    if (!H.resetArm) { H.resetArm = true; renderHost(); setTimeout(() => { H.resetArm = false; if (H.phase === 'lobby' || H.phase === 'over') renderHost(); }, 4000); return; }
+    H.resetArm = false; H.scores = { players: {}, games: [] }; H.players.forEach(p => sc(p)); saveScores(); broadcast(); renderHost();
+  });
   const secs = $('#secs'); if (secs) secs.onchange = () => { H.secs = +secs.value; };
-  const mode = $('#mode'); if (mode) mode.onchange = () => { H.mode = mode.value; renderHost(); sendSanta(); };
   app.querySelectorAll('[data-kick]').forEach(b => b.onclick = () => {
     const p = H.players.get(b.dataset.kick);
     if (p) { try { p.conn?.send({ t: 'kicked' }); p.conn?.close(); } catch {} H.players.delete(p.id); }
@@ -446,11 +512,14 @@ function renderHost() {
   });
 }
 document.addEventListener('keydown', e => {
-  if (!H.code || e.target.matches('input,select,textarea,button')) return;
+  if (!H.code || e.target.matches('input,select,textarea')) return;
+  const n = /^(Digit|Numpad)([1-4])$/.exec(e.code);
+  if (n && H.phase === 'question' && +n[2] <= H.opts.length) { e.preventDefault(); santaPick(+n[2] - 1); return; }
+  if (e.target.matches('button')) return;
   if (e.code === 'Space' || e.code === 'Enter') {
     e.preventDefault();
     if (H.phase === 'lobby' && H.players.size >= 2) startRound();
-    else if (H.phase === 'question') endRound();
+    else if (H.phase === 'question' && H.pick != null) endRound();
     else if (H.phase === 'reveal') nextStep();
   }
 });
@@ -507,7 +576,8 @@ function tickPhone() {
 }
 function choose(k) {
   const s = P.state; if (!s || s.phase !== 'question') return;
-  if (P.deadline - Date.now() <= 0) return;
+  if (s.role !== 'santa' && P.deadline - Date.now() <= 0) return;
+  if (s.waiting && s.role !== 'santa') return;
   if (s.role === 'santa') { s.pick = k; P.conn.send({ t: 'santaPick', round: s.round, choice: k }); }
   else { if (!s.alive) return; s.choice = k; P.conn.send({ t: 'answer', round: s.round, choice: k }); }
   renderPhone();
@@ -515,20 +585,21 @@ function choose(k) {
 function renderPhone() {
   const s = P.state; if (!s) return;
   const santa = s.role === 'santa';
-  const head = `<header><span class="brand">Odd Elf Out</span><span class="row"><span class="pill">${santa ? 'Santa' : esc(s.name)}</span></span></header>`;
+  const head = `<header><span class="brand">Odd Elf Out</span><span class="row">${santa ? '' : `<span class="pill">${s.pts} pts${s.rank ? ' · #' + s.rank : ''}</span>`}<span class="pill">${santa ? 'Santa' : esc(s.name)}</span></span></header>`;
   let body = '';
   const optBtns = (sel, disabled) => `<div class="opts">${s.opts.map((o, k) => `<button class="opt c${k} ${k === sel ? 'sel' : ''}" data-k="${k}" ${disabled ? 'disabled' : ''}><span class="g">${GLYPH[k]}</span><span class="l">${esc(o)}</span></button>`).join('')}</div>`;
   if (santa) {
     const role = `<div class="santa-role"><b>You are Santa.</b> Pick secretly. Every elf who matches you is out.</div>`;
-    if (s.mode !== 'phone') body = `<div class="center"><h2>Santa phone is ready</h2><p class="muted">The host has Santa on <b>Random</b>. Ask them to switch “Who is Santa?” to “A person on a Santa phone”.</p></div>`;
-    else if (s.phase === 'lobby') body = `<div class="center">${role}<h2>Waiting for the host to start</h2><p class="muted">${s.aliveCount} elves have joined.</p></div>`;
-    else if (s.phase === 'question') body = `${role}<div class="row" style="justify-content:space-between;margin-bottom:10px"><h2 style="font-size:26px">${esc(s.q)}</h2><span class="ptimer" id="ptime"></span></div>${optBtns(s.pick, false)}<p class="muted" style="text-align:center">${s.pick != null ? 'Locked in. You can still change it.' : 'Tap to choose. No pick means a random one.'}</p>`;
+    if (s.phase === 'lobby') body = `<div class="center">${role}<h2>Waiting for the host to start</h2><p class="muted">${s.total} elves have joined.</p></div>`;
+    else if (s.phase === 'question') body = `${role}<div class="row" style="justify-content:space-between;margin-bottom:10px"><h2 style="font-size:26px">${esc(s.q)}</h2><span class="ptimer" id="ptime"></span></div>${optBtns(s.pick, false)}<p class="muted" style="text-align:center">${s.pick != null ? (s.waiting ? 'Locked in. Revealing…' : 'Locked in. You can still change it.') : (s.waiting ? 'Time’s up! Everyone is waiting for you. Pick now!' : 'Tap to choose. The round waits for you.')}</p>`;
     else if (s.phase === 'reveal') body = `<div class="center"><div class="huge">🎅</div><h2>You picked “${esc(s.opts[s.pick])}”</h2><p class="muted">${s.aliveCount} elves still in. Watch the big screen.</p></div>`;
-    else body = `<div class="center"><div class="huge">🎄</div><h2>Game over</h2><p class="muted">Waiting for the next game.</p></div>`;
+    else body = `<div class="center"><div class="huge">🎄</div><h2>${s.winner ? esc(s.winner) + ' wins!' : 'Game over'}</h2><p class="muted">Start the next game from the big screen.</p></div>`;
   } else if (s.phase === 'lobby') {
     body = `<div class="center"><div class="huge">🧝</div><h2>You’re in, ${esc(s.name)}!</h2><p class="muted">${s.total} elves in the workshop. Watch the big screen. The game starts soon.</p></div>`;
   } else if (s.late && !s.alive) {
     body = `<div class="center"><div class="huge">⏳</div><h2>Game in progress</h2><p class="muted">You’ll be in the next game. Cheer from the sidelines!</p></div>`;
+  } else if (s.phase === 'question' && s.alive && s.waiting) {
+    body = `<div class="center"><div class="huge">🎅</div><h2>Time’s up!</h2><p>${s.choice != null ? `You locked in <b>${esc(s.opts[s.choice])}</b>.` : 'You didn’t pick in time…'}</p><p class="muted">Waiting for Santa to choose.</p></div>`;
   } else if (s.phase === 'question' && s.alive) {
     body = `<div class="row" style="justify-content:space-between;margin-bottom:12px"><h2 style="font-size:26px">${s.emo} ${esc(s.q)}</h2><span class="ptimer" id="ptime"></span></div>${optBtns(s.choice, false)}<p class="muted" style="text-align:center">${s.choice != null ? 'Locked in. You can change it until time runs out.' : 'Pick anything Santa won’t!'}</p>`;
   } else if (s.phase === 'question') {

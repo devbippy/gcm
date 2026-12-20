@@ -10,12 +10,19 @@ It's one file, `index.html`. You don't need a server or an account. Phones conne
 2. Guests scan the QR code, or go to the site and type the 4-letter room code. No app needed.
 3. Press **Start the game** once at least 2 elves have joined. Space or Enter moves the game forward too.
 4. Each round, players pick an answer on their phone and can change it until time runs out.
-5. The reveal shows Santa's pick and who picked what. Anyone who matched Santa, or snoozed, is out.
-6. If everyone left would be knocked out, it's a **Christmas miracle** and nobody is out that round.
+5. **The host is Santa** and secretly picks an answer every round:
+   - press **1**–**4** on the host keyboard (nothing appears on screen except "Santa has chosen"), or
+   - scan the small Santa QR code in the lobby on your own phone and pick from there.
+   When time runs out the answers lock, and the round waits for Santa's pick.
+6. The reveal shows Santa's pick and who picked what. Anyone who matched Santa, or snoozed, is out.
+7. If everyone left would be knocked out, it's a **Christmas miracle** and nobody is out that round.
 
-### Who is Santa?
-- **Random**: the North Pole picks for you.
-- **A person on a Santa phone**: scan the small Santa QR in the lobby privately. That phone picks each round and is never eliminated. If Santa doesn't pick in time, the pick is random.
+### Scoreboard
+- Survive a round: **+1 point**. Win a game (last elf standing): **+5 points**.
+- Scores add up over every game you play that night. The table shows points, wins and games played, plus a list of past winners. It's on the lobby and game-over screens, and each phone shows its own points and rank.
+- Scores are saved in the host's browser, matched to each guest's phone. They survive a page reload or closing the tab, as long as you host from the same browser.
+- After a reload the room keeps the same code, so phones reconnect on their own.
+- **Copy scores** copies the table as text. **Reset scores** (tap twice) starts fresh.
 
 ### Other details
 - 40 Christmas prompts. Rounds use 4 options while more than 6 players are left, then 3.
